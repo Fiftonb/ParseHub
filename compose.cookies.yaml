@@ -2,5 +2,10 @@ services:
   import-api:
     environment:
       PARSEHUB_IMPORT_YOUTUBE_COOKIES_FILE: /run/parsehub/youtube-cookies.txt
+    group_add:
+      - "${PARSEHUB_YOUTUBE_SESSION_GID:-10001}"
     volumes:
-      - "${PARSEHUB_YOUTUBE_COOKIES_FILE:?set PARSEHUB_YOUTUBE_COOKIES_FILE}:/run/parsehub/youtube-cookies.txt:ro"
+      - type: bind
+        source: "${PARSEHUB_YOUTUBE_SESSION_DIR:?set PARSEHUB_YOUTUBE_SESSION_DIR}"
+        target: /run/parsehub
+        read_only: true

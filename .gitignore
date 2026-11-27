@@ -1,6 +1,8 @@
 .venv
 .idea
 .env
+youtube-cookies.txt
+.youtube-cookies.*
 __pycache__/
 *.egg-info/
 .claude

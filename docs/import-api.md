@@ -91,6 +91,8 @@ curl -sS http://127.0.0.1:8765/v1/imports/a-uuid \
 
 状态为 `queued`、`downloading`、`processing`、`succeeded` 或 `failed`。成功后：
 
+任务轮询、退避与恢复边界见 [导入任务进度约定](import-progress.md)。
+
 ```json
 {
   "id": "a-uuid",
@@ -126,18 +128,137 @@ Connection: close
 
 API key 只从环境变量读取，使用常量时间比较，不写入 URL、响应、日志或仓库。不要在命令行中直接粘贴真实密钥，优先使用受保护的 `.env` 或部署平台的 secret 注入。
 
-## 可选 YouTube 登录态
+## YouTube 登录态同步
 
-默认不读取 Chrome、Firefox 或任何用户目录。运维可提供一个 Netscape Cookie 文件，服务只保留 `youtube.com` 域 Cookie，复制到容器 `/tmp` tmpfs 内的 `0700` 私有临时目录，Cookie 文件权限为 `0600`，并在元数据与下载结束后删除。
+默认不读取 Chrome、Firefox 或任何用户目录。仓库提供只接受显式 Netscape Cookie 文件的同步命令：
 
 ```bash
-PARSEHUB_YOUTUBE_COOKIES_FILE=/absolute/path/youtube.cookies.txt \
-  docker compose -f compose.yaml -f compose.cookies.yaml up --build
+scripts/sync-youtube-session --help
 ```
 
-挂载在容器内为只读，宿主机文件及必要父目录需可由容器 UID `10001` 读取。Cookie 内容不会出现在 API 响应中。需要登录、年龄验证或反机器人验证时，任务以 `login_required` 失败。
+命令会拒绝浏览器 profile 路径、源文件符号链接、非法 Netscape 记录和过期凭据，只保留真实的 `youtube.com` 或其子域。匿名 visitor Cookie 不足以更新已有登录文件。输出固定为 `youtube-cookies.txt`，先在内存中完成校验和筛选，再在同目录临时写入、`fsync` 并原子替换。替换开始前的失败会保留旧文件。替换成功后若目录 `fsync` 失败，命令会明确报告新文件已经安装但持久化未确认，重试是安全的。
 
-生产部署不会自动同步浏览器登录态。可把运维确认允许导出的 Netscape Cookie 文件放入受保护的部署 secret 或只读挂载，再由运行环境定期更换。该文件可能随会话轮换或过期，失效后需要重新导入并更新 secret。容器不会修改挂载源文件，也不会自动访问 Chrome 配置。
+### 本机与容器目录
+
+首次创建专用 session 目录并导入导出文件：
+
+```bash
+scripts/sync-youtube-session \
+  --source /absolute/path/youtube-cookies.txt \
+  --output-dir "$HOME/.config/parsehub/youtube-session"
+```
+
+默认目录权限为 `0700`，文件权限为 `0600`。Compose 只挂载这个专用子目录，不暴露其父目录。
+
+Linux 上容器进程以 UID `10001` 运行。使用专用只读组时，先创建组并把运行同步命令的账号加入该组，重新登录后取得数字 GID：
+
+```bash
+sudo groupadd --system parsehub-youtube-session
+sudo usermod -aG parsehub-youtube-session <deploy-user>
+getent group parsehub-youtube-session
+```
+
+然后让命令输出组可读模式：
+
+```bash
+scripts/sync-youtube-session \
+  --source /absolute/path/youtube-cookies.txt \
+  --output-dir /srv/parsehub-youtube-session \
+  --group-gid <numeric-gid>
+```
+
+组模式使用目录 `0750`、文件 `0640`，用户仍是所有者。Compose 的 `PARSEHUB_YOUTUBE_SESSION_GID` 必须设为同一个数字 GID。macOS Colima 可用当前用户主组：
+
+```bash
+scripts/sync-youtube-session \
+  --source /absolute/path/youtube-cookies.txt \
+  --output-dir "$HOME/.config/parsehub/youtube-session" \
+  --group-gid "$(id -g)"
+```
+
+Compose 读取两个宿主环境变量：
+
+| 变量 | 用途 |
+|---|---|
+| `PARSEHUB_YOUTUBE_SESSION_DIR` | 必填，专用 session 目录的绝对路径 |
+| `PARSEHUB_YOUTUBE_SESSION_GID` | 可选，数字 GID，默认 `10001` |
+
+在已有受保护 `.env` 中只追加这两项，不覆盖其他配置：
+
+```dotenv
+PARSEHUB_YOUTUBE_SESSION_DIR=/absolute/path/parsehub-youtube-session
+PARSEHUB_YOUTUBE_SESSION_GID=<numeric-gid>
+```
+
+使用目录挂载的 Compose：
+
+```bash
+docker compose -f compose.yaml -f compose.cookies.yaml up --build
+```
+
+容器内的当前文件路径为 `/run/parsehub/youtube-cookies.txt`。挂载和目标目录均为只读。验证运行容器里的 UID `10001` 可以读取：
+
+```bash
+docker compose -f compose.yaml -f compose.cookies.yaml exec --user 10001 \
+  import-api test -r /run/parsehub/youtube-cookies.txt
+```
+
+挂载的是目录而不是单文件。运行中的同一容器里，新导入任务会在开始时读取并复制当前 `youtube-cookies.txt`，已有任务继续使用自己的 `/tmp` 私有副本；更新登录态不需要重启容器，也不会影响已经运行的任务。服务只保留 `youtube.com` 域 Cookie，私有副本目录为 `0700`、文件为 `0600`，任务结束后删除。
+
+### SSH 更新
+
+显式选择 SSH 目标：
+
+```bash
+scripts/sync-youtube-session \
+  --source /absolute/path/youtube-cookies.txt \
+  --ssh-target deploy@example.invalid \
+  --remote-dir /srv/parsehub-youtube-session \
+  --group-gid <numeric-gid>
+```
+
+SSH 始终启用 `BatchMode=yes` 和 `StrictHostKeyChecking=yes`。省略 `--ssh-known-hosts` 时使用 OpenSSH 已配置的受信 known_hosts。需要指定文件时可显式传入：
+
+```bash
+scripts/sync-youtube-session \
+  --source /absolute/path/youtube-cookies.txt \
+  --ssh-target deploy@example.invalid \
+  --ssh-known-hosts /absolute/path/known_hosts \
+  --remote-dir /srv/parsehub-youtube-session
+```
+
+Cookie 内容只通过 SSH stdin 传输，不进入 argv 或日志。远端校验完整长度和 SHA-256 后才在同目录原子替换。截断、远端格式校验或权限检查在替换前失败时保留旧文件。替换后的目录同步失败或 SSH 回执丢失时，命令会通过第二次受信 SSH 连接读取目标 SHA-256 进行复核：摘要一致时报告已安装并给出告警，无法复核时明确报告结果未知，绝不会错误声称旧文件仍然存在。远端目录必须预先存在并由 SSH 用户拥有。
+
+### 常用环境缺省
+
+配置以下环境变量后，日常只需运行 `scripts/sync-youtube-session`：
+
+| 变量 | 用途 |
+|---|---|
+| `PARSEHUB_YOUTUBE_SESSION_SOURCE` | 显式 Netscape 导出文件 |
+| `PARSEHUB_YOUTUBE_SESSION_DIR` | 本机目标目录 |
+| `PARSEHUB_YOUTUBE_SESSION_GID` | 可选只读组 GID |
+| `PARSEHUB_YOUTUBE_SSH_TARGET` | SSH `host` 或 `user@host` |
+| `PARSEHUB_YOUTUBE_SSH_KNOWN_HOSTS` | 可选显式 known_hosts |
+| `PARSEHUB_YOUTUBE_REMOTE_DIR` | SSH 模式远端目录 |
+
+本机目录与 SSH 目标二选一。
+脚本不会自动加载 `.env`。请通过受保护的 shell profile、进程管理器或一次性启动包装把上述变量导出到命令环境。
+
+### 从单文件挂载迁移
+
+旧部署若使用单个 `PARSEHUB_YOUTUBE_COOKIES_FILE` 文件挂载，先把现有文件安全导入专用目录，再更新环境变量：
+
+```bash
+scripts/sync-youtube-session \
+  --source /absolute/path/current-youtube-cookies.txt \
+  --output-dir /srv/parsehub-youtube-session \
+  --group-gid <numeric-gid>
+```
+
+然后从宿主 `.env` 移除旧的 `PARSEHUB_YOUTUBE_COOKIES_FILE` 单文件挂载变量，追加 `PARSEHUB_YOUTUBE_SESSION_DIR` 和 `PARSEHUB_YOUTUBE_SESSION_GID`，重新应用 `compose.cookies.yaml`。容器内部的 `PARSEHUB_IMPORT_YOUTUBE_COOKIES_FILE` 由 Compose 设置，不需要人工覆盖。
+
+生产不会自动同步浏览器登录态。运维确认允许导出的会话文件需要通过受保护本地路径、部署 secret 或受信 SSH 显式传递。该文件可能随会话轮换或过期，失效后重新导出并执行同一条同步命令。仓库内工具不会访问 Chrome 配置。
 
 ## 下载与存储约束
 
