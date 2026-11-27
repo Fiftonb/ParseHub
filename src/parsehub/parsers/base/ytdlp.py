@@ -102,7 +102,7 @@ def _subprocess_kwargs() -> dict[str, Any]:
     return {}
 
 
-async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+async def terminate_process(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
 
@@ -247,8 +247,11 @@ async def _run_ytdlp_json(
     *,
     proxy: str | None = None,
     cookie_text: str | None = None,
+    cookie_file: Path | None = None,
 ) -> dict[str, Any]:
     with _materialize_cookie(cookie_text) as cookie_args:
+        if cookie_file is not None:
+            cookie_args = ["--cookies", str(cookie_file)]
         argv = [
             *_yt_dlp_base_cmd(),
             *cli_args,
@@ -267,7 +270,7 @@ async def _run_ytdlp_json(
         try:
             stdout, stderr = await proc.communicate()
         except asyncio.CancelledError:
-            await _terminate_process(proc)
+            await terminate_process(proc)
             raise
 
     stdout_text = _decode_output(stdout)
@@ -280,6 +283,28 @@ async def _run_ytdlp_json(
     except Exception as e:
         detail = stderr_text.strip() or str(e)
         raise RuntimeError(f"解析 yt-dlp JSON 失败: {detail}") from e
+
+
+async def run_ytdlp_json(
+    url: str,
+    cli_args: list[str],
+    *,
+    proxy: str | None = None,
+    cookie_text: str | None = None,
+    cookie_file: Path | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Run yt-dlp JSON extraction with optional ParseHub-compatible credentials."""
+    operation = _run_ytdlp_json(
+        url,
+        cli_args,
+        proxy=proxy,
+        cookie_text=cookie_text,
+        cookie_file=cookie_file,
+    )
+    if timeout_seconds is None:
+        return await operation
+    return await asyncio.wait_for(operation, timeout=timeout_seconds)
 
 
 async def _read_ytdlp_stream(
@@ -336,7 +361,7 @@ async def _run_ytdlp_download(
             **_subprocess_kwargs(),
         )
         if proc.stdout is None or proc.stderr is None:
-            await _terminate_process(proc)
+            await terminate_process(proc)
             raise RuntimeError("yt-dlp 子进程 stdout/stderr 未正确初始化")
 
         stdout_task = asyncio.create_task(
@@ -351,13 +376,13 @@ async def _run_ytdlp_download(
             returncode = await wait_task
             await asyncio.gather(stdout_task, stderr_task)
         except asyncio.CancelledError:
-            await _terminate_process(proc)
+            await terminate_process(proc)
             for task in (stdout_task, stderr_task, wait_task):
                 task.cancel()
             await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
             raise
         except Exception:
-            await _terminate_process(proc)
+            await terminate_process(proc)
             for task in (stdout_task, stderr_task, wait_task):
                 task.cancel()
             await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
@@ -365,6 +390,37 @@ async def _run_ytdlp_download(
 
     if returncode:
         raise RuntimeError(_ytdlp_error(returncode, stdout_tail, stderr_tail))
+
+
+async def run_ytdlp_download(
+    info_json: dict[str, Any],
+    cli_args: list[str],
+    *,
+    outtmpl: str,
+    connections: int,
+    proxy: str | None = None,
+    headers: dict | None = None,
+    callback: ProgressCallback | None = None,
+    callback_args: tuple = (),
+    callback_kwargs: dict | None = None,
+    timeout_seconds: float | None = None,
+) -> None:
+    """Download a previously extracted yt-dlp item using ParseHub's shared process layer."""
+    operation = _run_ytdlp_download(
+        info_json,
+        cli_args,
+        outtmpl=outtmpl,
+        connections=connections,
+        proxy=proxy,
+        headers=headers,
+        callback=callback,
+        callback_args=callback_args,
+        callback_kwargs=callback_kwargs,
+    )
+    if timeout_seconds is None:
+        await operation
+        return
+    await asyncio.wait_for(operation, timeout=timeout_seconds)
 
 
 class YtParser(BaseParser, register=False):
