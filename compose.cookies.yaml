@@ -1,0 +1,6 @@
+services:
+  import-api:
+    environment:
+      PARSEHUB_IMPORT_YOUTUBE_COOKIES_FILE: /run/parsehub/youtube-cookies.txt
+    volumes:
+      - "${PARSEHUB_YOUTUBE_COOKIES_FILE:?set PARSEHUB_YOUTUBE_COOKIES_FILE}:/run/parsehub/youtube-cookies.txt:ro"

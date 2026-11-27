@@ -1,0 +1,33 @@
+services:
+  import-api:
+    build:
+      context: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PARSEHUB_IMPORT_HOST_PORT:-8765}:8765"
+    environment:
+      PARSEHUB_IMPORT_API_KEY: "${PARSEHUB_IMPORT_API_KEY:?set PARSEHUB_IMPORT_API_KEY}"
+      PARSEHUB_IMPORT_BIND: 0.0.0.0
+      PARSEHUB_IMPORT_PORT: "8765"
+      PARSEHUB_IMPORT_PUBLIC_BASE_URL: "${PARSEHUB_IMPORT_PUBLIC_BASE_URL:-http://127.0.0.1:8765}"
+      PARSEHUB_IMPORT_STORAGE_DIR: /data/imports
+      PARSEHUB_IMPORT_MAX_CONCURRENCY: "${PARSEHUB_IMPORT_MAX_CONCURRENCY:-1}"
+      PARSEHUB_IMPORT_QUEUE_CAPACITY: "${PARSEHUB_IMPORT_QUEUE_CAPACITY:-8}"
+      PARSEHUB_IMPORT_JOB_TIMEOUT_SECONDS: "${PARSEHUB_IMPORT_JOB_TIMEOUT_SECONDS:-1800}"
+      PARSEHUB_IMPORT_MAX_FILE_BYTES: "${PARSEHUB_IMPORT_MAX_FILE_BYTES:-2147483648}"
+      PARSEHUB_IMPORT_MAX_STORAGE_BYTES: "${PARSEHUB_IMPORT_MAX_STORAGE_BYTES:-34359738368}"
+      PARSEHUB_IMPORT_RETENTION_SECONDS: "${PARSEHUB_IMPORT_RETENTION_SECONDS:-604800}"
+      PARSEHUB_IMPORT_MAX_JOBS: "${PARSEHUB_IMPORT_MAX_JOBS:-100}"
+    volumes:
+      - import-data:/data/imports
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  import-data:

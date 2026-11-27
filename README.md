@@ -79,6 +79,11 @@ uv add "parsehub[cli]"
 
 ## 🚀 快速开始
 
+需要本机 YouTube 媒体导入 REST API 与 Docker 部署时，见
+[YouTube 媒体导入 API](docs/import-api.md)。
+本机 Docker 使用 Colima 时，在命令中加入 `--context colima`。
+该 API 强制要求通过环境变量配置服务级 Bearer API key。
+
 ### CLI
 
 #### 解析链接或分享文案
