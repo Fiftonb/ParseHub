@@ -8,14 +8,24 @@ from typing import Protocol
 from uuid import uuid4
 
 from .config import ImportApiConfig
-from .downloader import ImportFailure, PreparedImport, YoutubeImporter
-from .models import ImportJob, JobError, JobStatus
+from .downloader import (
+    ImportFailure,
+    PreparedImport,
+    ProgressReporter,
+    YoutubeImporter,
+)
+from .models import ImportJob, ImportProgress, ImportProgressStage, JobError, JobStatus
 from .storage import ImportStorage, JobNotFound, StorageFullError
 from .urls import YoutubeSource, normalize_youtube_url
 
 
 class Importer(Protocol):
-    async def import_video(self, source: YoutubeSource, work_dir: Path) -> PreparedImport: ...
+    async def import_video(
+        self,
+        source: YoutubeSource,
+        work_dir: Path,
+        progress: ProgressReporter | None = None,
+    ) -> PreparedImport: ...
 
 
 class QueueFullError(RuntimeError):
@@ -85,9 +95,26 @@ class ImportService:
     def _run_job(self, job_id: str, source: YoutubeSource) -> None:
         work_dir: Path | None = None
         try:
-            self.storage.update_status(job_id, JobStatus.DOWNLOADING)
+            self.storage.update_status(
+                job_id,
+                JobStatus.DOWNLOADING,
+                progress=ImportProgress(
+                    stage=ImportProgressStage.METADATA,
+                    downloaded_bytes=None,
+                    total_bytes=None,
+                    percent=None,
+                ),
+            )
             work_dir = self.storage.work_dir(job_id)
-            result = asyncio.run(self.importer.import_video(source, work_dir))
+
+            def report_progress(progress: ImportProgress) -> None:
+                self.storage.update_progress(job_id, progress)
+
+            result = asyncio.run(self.importer.import_video(
+                source,
+                work_dir,
+                progress=report_progress,
+            ))
             self.storage.update_status(job_id, JobStatus.PROCESSING)
             self.storage.save_success(
                 job_id,

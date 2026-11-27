@@ -14,6 +14,8 @@ from .models import (
     TERMINAL_STATUSES,
     CoverAsset,
     ImportJob,
+    ImportProgress,
+    ImportProgressStage,
     JobError,
     JobStatus,
     VideoAsset,
@@ -75,6 +77,12 @@ class ImportStorage:
             created_at=now.isoformat(),
             updated_at=now.isoformat(),
             expires_at=(now + timedelta(seconds=self.retention_seconds)).isoformat(),
+            progress=ImportProgress(
+                stage=ImportProgressStage.QUEUED,
+                downloaded_bytes=None,
+                total_bytes=None,
+                percent=None,
+            ),
         )
         with self._lock:
             self._job_dir(job_id).mkdir(parents=False, exist_ok=False)
@@ -96,6 +104,7 @@ class ImportStorage:
         status: JobStatus,
         *,
         error: JobError | None = None,
+        progress: ImportProgress | None = None,
     ) -> ImportJob:
         with self._lock:
             job = self._read(job_id)
@@ -103,6 +112,28 @@ class ImportStorage:
             job.updated_at = datetime.now(UTC).isoformat()
             job.expires_at = self._expiry_iso()
             job.error = error
+            if progress is not None:
+                job.progress = progress
+            else:
+                stage = {
+                    JobStatus.QUEUED: ImportProgressStage.QUEUED,
+                    JobStatus.DOWNLOADING: ImportProgressStage.METADATA,
+                    JobStatus.PROCESSING: ImportProgressStage.PROCESSING,
+                    JobStatus.SUCCEEDED: ImportProgressStage.DONE,
+                    JobStatus.FAILED: ImportProgressStage.FAILED,
+                }[status]
+                job.progress = job.effective_progress.with_stage(stage)
+            self._write(job)
+            return job
+
+    def update_progress(self, job_id: str, progress: ImportProgress) -> ImportJob:
+        with self._lock:
+            job = self._read(job_id)
+            if job.status in TERMINAL_STATUSES or job.progress == progress:
+                return job
+            job.progress = progress
+            job.updated_at = datetime.now(UTC).isoformat()
+            job.expires_at = self._expiry_iso()
             self._write(job)
             return job
 
@@ -142,6 +173,9 @@ class ImportStorage:
                     height=cover_height,
                 )
                 job.status = JobStatus.SUCCEEDED
+                job.progress = job.effective_progress.with_stage(
+                    ImportProgressStage.DONE,
+                )
                 job.updated_at = datetime.now(UTC).isoformat()
                 job.expires_at = self._expiry_iso()
                 job.error = None
@@ -181,6 +215,9 @@ class ImportStorage:
                     job.error = JobError(
                         code="import_interrupted",
                         message="服务重启前任务未完成，请重新提交导入。",
+                    )
+                    job.progress = job.effective_progress.with_stage(
+                        ImportProgressStage.FAILED,
                     )
                     self._write(job)
                     recovered += 1

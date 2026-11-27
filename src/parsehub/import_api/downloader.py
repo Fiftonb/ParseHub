@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,11 @@ from PIL import Image
 
 from ..parsers.base.ytdlp import run_ytdlp_download, run_ytdlp_json, terminate_process
 from .config import ImportApiConfig
+from .models import (
+    DownloadStreamProgress,
+    ImportProgress,
+    ImportProgressStage,
+)
 from .urls import YoutubeSource
 
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mkv", ".webm", ".mov"})
@@ -30,6 +36,11 @@ _LOGIN_MARKERS = (
     "members-only",
     "private video",
 )
+type ProgressReporter = Callable[[ImportProgress], None]
+type ProgressClock = Callable[[], float]
+
+_PROGRESS_WRITE_INTERVAL_SECONDS = 0.25
+_MAX_PROGRESS_STREAMS = 16
 
 
 class ImportFailure(RuntimeError):
@@ -58,18 +69,230 @@ class PreparedImport:
     cover_height: int
 
 
+@dataclass(slots=True)
+class _TrackedDownloadStream:
+    key: str
+    downloaded_bytes: int = 0
+    total_bytes: int | None = None
+    finished: bool = False
+
+
+class ImportDownloadProgressTracker:
+    def __init__(
+        self,
+        report: ProgressReporter,
+        *,
+        expected_streams: int,
+        min_interval_seconds: float = _PROGRESS_WRITE_INTERVAL_SECONDS,
+        clock: ProgressClock = time.monotonic,
+    ) -> None:
+        self._report = report
+        self._expected_streams = max(1, expected_streams)
+        self._min_interval_seconds = max(0.0, min_interval_seconds)
+        self._clock = clock
+        self._streams: list[_TrackedDownloadStream] = []
+        self._stream_indexes: dict[str, int] = {}
+        self._current_stream_index: int | None = None
+        self._last_report_at: float | None = None
+        self._last_reported: ImportProgress | None = None
+
+    def update(self, data: dict[str, Any]) -> ImportProgress:
+        status = str(data.get("status") or "")
+        format_id = self._format_id(data.get("format_id"))
+        downloaded_bytes = self._nonnegative_int(data.get("downloaded_bytes"))
+        total_bytes = self._explicit_total(data.get("total_bytes"))
+        index = self._select_stream(
+            format_id,
+            downloading=status == "downloading",
+        )
+        if index is not None:
+            stream = self._streams[index]
+            stream.downloaded_bytes = max(stream.downloaded_bytes, downloaded_bytes)
+            if total_bytes is not None:
+                stream.total_bytes = max(stream.total_bytes or 0, total_bytes)
+            if status == "finished":
+                stream.finished = True
+
+        progress = self._snapshot()
+        now = self._clock()
+        structural_change = (
+            self._last_reported is None
+            or status in {"finished", "error"}
+            or len(progress.streams) != len(self._last_reported.streams)
+        )
+        if (
+            structural_change
+            or self._last_report_at is None
+            or now - self._last_report_at >= self._min_interval_seconds
+        ):
+            self._emit(progress, now=now)
+        return progress
+
+    def finish(self) -> ImportProgress:
+        progress = self._snapshot(download_complete=True)
+        if progress != self._last_reported:
+            self._emit(progress, now=self._clock())
+        return progress
+
+    def _select_stream(self, format_id: str, *, downloading: bool) -> int | None:
+        if format_id and format_id in self._stream_indexes:
+            self._current_stream_index = self._stream_indexes[format_id]
+            return self._current_stream_index
+        if (
+            format_id
+            and downloading
+            and self._current_stream_index is not None
+            and self._streams[self._current_stream_index].finished
+        ):
+            self._current_stream_index = None
+        if not format_id and self._current_stream_index is not None:
+            stream = self._streams[self._current_stream_index]
+            if not (downloading and stream.finished):
+                return self._current_stream_index
+        if not format_id and self._current_stream_index is None and not downloading:
+            return None
+        if len(self._streams) >= _MAX_PROGRESS_STREAMS:
+            return self._current_stream_index
+
+        key = format_id or f"stream-{len(self._streams)}"
+        index = len(self._streams)
+        self._streams.append(_TrackedDownloadStream(key=key))
+        if format_id:
+            self._stream_indexes[format_id] = index
+        self._current_stream_index = index
+        return index
+
+    def _snapshot(self, *, download_complete: bool = False) -> ImportProgress:
+        streams = tuple(
+            DownloadStreamProgress(
+                index=index,
+                downloaded_bytes=stream.downloaded_bytes,
+                total_bytes=stream.total_bytes,
+                percent=self._percent(stream),
+            )
+            for index, stream in enumerate(self._streams)
+        )
+        downloaded_bytes = sum(stream.downloaded_bytes for stream in streams)
+        expected_streams_seen = len(streams) >= self._expected_streams
+        all_totals_explicit = (
+            expected_streams_seen
+            and all(stream.total_bytes is not None for stream in streams)
+        )
+        all_streams_finished = bool(streams) and all(
+            stream.percent is not None and stream.percent >= 100
+            for stream in streams
+        )
+        expected_streams_complete = (
+            expected_streams_seen
+            and all_streams_finished
+        )
+        observed_streams_complete = (
+            download_complete
+            and all_streams_finished
+        )
+        total_bytes = (
+            sum(stream.total_bytes or 0 for stream in streams)
+            if all_totals_explicit or (
+                observed_streams_complete
+                and all(stream.total_bytes is not None for stream in streams)
+            )
+            else None
+        )
+        if total_bytes is not None and total_bytes > 0:
+            percent = round(min(downloaded_bytes / total_bytes * 100, 100), 2)
+        elif expected_streams_complete or observed_streams_complete:
+            percent = 100.0
+        else:
+            percent = None
+        return ImportProgress(
+            stage=ImportProgressStage.DOWNLOADING,
+            downloaded_bytes=downloaded_bytes,
+            total_bytes=total_bytes,
+            percent=percent,
+            streams=streams,
+        )
+
+    def _emit(self, progress: ImportProgress, *, now: float) -> None:
+        self._report(progress)
+        self._last_report_at = now
+        self._last_reported = progress
+
+    @staticmethod
+    def _percent(stream: _TrackedDownloadStream) -> float | None:
+        if stream.finished:
+            return 100.0
+        if stream.total_bytes is None or stream.total_bytes <= 0:
+            return None
+        return round(min(stream.downloaded_bytes / stream.total_bytes * 100, 100), 2)
+
+    @staticmethod
+    def _format_id(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        return value.strip()[:128]
+
+    @staticmethod
+    def _nonnegative_int(value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return 0
+        return max(0, int(value))
+
+    @staticmethod
+    def _explicit_total(value: object) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return None
+        total = int(value)
+        return total if total > 0 else None
+
+
 class YoutubeImporter:
     def __init__(self, config: ImportApiConfig) -> None:
         self.config = config
 
-    async def import_video(self, source: YoutubeSource, work_dir: Path) -> PreparedImport:
+    async def import_video(
+        self,
+        source: YoutubeSource,
+        work_dir: Path,
+        progress: ProgressReporter | None = None,
+    ) -> PreparedImport:
         deadline = time.monotonic() + self.config.job_timeout_seconds
         work_dir.mkdir(parents=True, exist_ok=True)
+        if progress:
+            progress(ImportProgress(
+                stage=ImportProgressStage.METADATA,
+                downloaded_bytes=None,
+                total_bytes=None,
+                percent=None,
+            ))
         with tempfile.TemporaryDirectory(prefix="parsehub-youtube-cookie-") as cookie_dir:
             cookie_path = self._copy_cookies(Path(cookie_dir))
             metadata = await self._extract_metadata(source, cookie_path=cookie_path, deadline=deadline)
             self._validate_metadata(source, metadata)
-            await self._download(metadata, work_dir, cookie_path=cookie_path, deadline=deadline)
+            if progress:
+                progress(ImportProgress(
+                    stage=ImportProgressStage.DOWNLOADING,
+                    downloaded_bytes=0,
+                    total_bytes=None,
+                    percent=None,
+                ))
+            download_progress = await self._download(
+                metadata,
+                work_dir,
+                cookie_path=cookie_path,
+                deadline=deadline,
+                progress=progress,
+            )
+            if progress:
+                progress(
+                    download_progress.with_stage(ImportProgressStage.PROCESSING)
+                    if download_progress
+                    else ImportProgress(
+                        stage=ImportProgressStage.PROCESSING,
+                        downloaded_bytes=None,
+                        total_bytes=None,
+                        percent=None,
+                    )
+                )
 
         video_path = self._single_media_path(work_dir, _VIDEO_SUFFIXES, "视频")
         cover_path = self._single_media_path(work_dir, _IMAGE_SUFFIXES, "封面")
@@ -133,7 +356,8 @@ class YoutubeImporter:
         *,
         cookie_path: Path | None,
         deadline: float,
-    ) -> None:
+        progress: ProgressReporter | None,
+    ) -> ImportProgress | None:
         output_template = str(work_dir / "source.%(ext)s")
         args = [
             "--ignore-config",
@@ -163,14 +387,31 @@ class YoutubeImporter:
             "3",
             *self._cookie_args(cookie_path),
         ]
+        selector = self._format_selector(metadata)
+        tracker = (
+            ImportDownloadProgressTracker(
+                progress,
+                expected_streams=2 if "+" in selector else 1,
+            )
+            if progress
+            else None
+        )
         try:
+            def report_ytdlp_progress(data: dict[str, Any]) -> None:
+                if tracker:
+                    tracker.update(data)
+
             await run_ytdlp_download(
                 metadata,
                 args,
                 outtmpl=output_template,
                 connections=4,
+                progress_hook=report_ytdlp_progress if tracker else None,
                 timeout_seconds=self._remaining(deadline),
             )
+            if tracker:
+                return tracker.finish()
+            return None
         except TimeoutError as exc:
             raise ImportFailure("import_timeout", "导入超过服务端配置的运行时间上限。") from exc
         except RuntimeError as exc:

@@ -57,6 +57,7 @@ class FakeImporter:
         self,
         source: Any,
         work_dir: Path,
+        progress: Any = None,
     ) -> PreparedImport:
         video = work_dir / "source.mp4"
         cover = work_dir / "source.jpg"
@@ -75,7 +76,12 @@ class FakeImporter:
 
 
 class LoginRequiredImporter:
-    async def import_video(self, source: Any, work_dir: Path) -> PreparedImport:
+    async def import_video(
+        self,
+        source: Any,
+        work_dir: Path,
+        progress: Any = None,
+    ) -> PreparedImport:
         raise LoginRequiredFailure()
 
 
@@ -84,7 +90,12 @@ class BlockingImporter(FakeImporter):
         self.started = threading.Event()
         self.release = threading.Event()
 
-    async def import_video(self, source: Any, work_dir: Path) -> PreparedImport:
+    async def import_video(
+        self,
+        source: Any,
+        work_dir: Path,
+        progress: Any = None,
+    ) -> PreparedImport:
         self.started.set()
         await asyncio.to_thread(self.release.wait, 5)
         return await super().import_video(source, work_dir)
@@ -517,6 +528,7 @@ class PrivateCookieTest(unittest.TestCase):
                 outtmpl: str,
                 connections: int,
                 timeout_seconds: float,
+                progress_hook: Any = None,
             ) -> None:
                 test.assertEqual(info_json["id"], VIDEO_ID)
                 test.assertEqual(connections, 4)

@@ -1,11 +1,12 @@
 import asyncio
+import inspect
 import json
 import os
 import signal
 import sys
 import tempfile
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,8 +39,10 @@ PROGRESS_TEMPLATE = (
     "%(progress.total_bytes)s\t"
     "%(progress.total_bytes_estimate)s\t"
     "%(progress.fragment_index)s\t"
-    "%(progress.fragment_count)s"
+    "%(progress.fragment_count)s\t"
+    "%(info.format_id)s"
 )
+type DownloadProgressHook = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 # 子进程失败时只保留尾部日志用于错误信息，避免长输出占用过多内存或污染异常文本。
 TAIL_LINES = 100
@@ -231,7 +234,7 @@ def _parse_progress_line(line: str) -> dict[str, Any] | None:
     if len(parts) < 6:
         return None
 
-    return {
+    progress: dict[str, Any] = {
         "status": parts[0],
         "downloaded_bytes": _optional_number(parts[1]),
         "total_bytes": _optional_number(parts[2]),
@@ -239,6 +242,9 @@ def _parse_progress_line(line: str) -> dict[str, Any] | None:
         "fragment_index": _optional_number(parts[4]),
         "fragment_count": _optional_number(parts[5]),
     }
+    if len(parts) >= 7 and parts[6] not in {"", "NA", "None", "none", "null"}:
+        progress["format_id"] = parts[6]
+    return progress
 
 
 async def _run_ytdlp_json(
@@ -314,14 +320,20 @@ async def _read_ytdlp_stream(
     callback: ProgressCallback | None,
     callback_args: tuple,
     callback_kwargs: dict,
+    progress_hook: DownloadProgressHook | None,
 ) -> None:
     while line := await stream.readline():
         text = _decode_output(line)
         progress_data = _parse_progress_line(text)
-        if progress_data and progress and callback:
-            count = progress.update(progress_data)
-            if count is not None:
-                await callback(count, 100, "bytes", *callback_args, **callback_kwargs)
+        if progress_data:
+            if progress_hook:
+                hook_result = progress_hook(progress_data)
+                if inspect.isawaitable(hook_result):
+                    await hook_result
+            if progress and callback:
+                count = progress.update(progress_data)
+                if count is not None:
+                    await callback(count, 100, "bytes", *callback_args, **callback_kwargs)
             continue
         tail.append(text)
 
@@ -337,6 +349,7 @@ async def _run_ytdlp_download(
     callback: ProgressCallback | None = None,
     callback_args: tuple = (),
     callback_kwargs: dict | None = None,
+    progress_hook: DownloadProgressHook | None = None,
 ) -> None:
     callback_kwargs = callback_kwargs or {}
     stdout_tail: deque[str] = deque(maxlen=TAIL_LINES)
@@ -345,7 +358,7 @@ async def _run_ytdlp_download(
 
     with _materialize_info_json(info_json) as info_path:
         argv = [*_yt_dlp_base_cmd(), *cli_args]
-        if callback:
+        if callback or progress_hook:
             argv = [arg for arg in argv if arg not in {"--quiet", "--no-progress"}]
             argv.extend(["--newline", "--progress-template", PROGRESS_TEMPLATE])
         argv.extend(["--load-info-json", info_path, "-o", outtmpl, "-N", str(connections)])
@@ -365,16 +378,35 @@ async def _run_ytdlp_download(
             raise RuntimeError("yt-dlp 子进程 stdout/stderr 未正确初始化")
 
         stdout_task = asyncio.create_task(
-            _read_ytdlp_stream(proc.stdout, stdout_tail, progress, callback, callback_args, callback_kwargs)
+            _read_ytdlp_stream(
+                proc.stdout,
+                stdout_tail,
+                progress,
+                callback,
+                callback_args,
+                callback_kwargs,
+                progress_hook,
+            )
         )
         stderr_task = asyncio.create_task(
-            _read_ytdlp_stream(proc.stderr, stderr_tail, progress, callback, callback_args, callback_kwargs)
+            _read_ytdlp_stream(
+                proc.stderr,
+                stderr_tail,
+                progress,
+                callback,
+                callback_args,
+                callback_kwargs,
+                progress_hook,
+            )
         )
         wait_task = asyncio.create_task(proc.wait())
 
         try:
-            returncode = await wait_task
-            await asyncio.gather(stdout_task, stderr_task)
+            returncode, _, _ = await asyncio.gather(
+                wait_task,
+                stdout_task,
+                stderr_task,
+            )
         except asyncio.CancelledError:
             await terminate_process(proc)
             for task in (stdout_task, stderr_task, wait_task):
@@ -403,6 +435,7 @@ async def run_ytdlp_download(
     callback: ProgressCallback | None = None,
     callback_args: tuple = (),
     callback_kwargs: dict | None = None,
+    progress_hook: DownloadProgressHook | None = None,
     timeout_seconds: float | None = None,
 ) -> None:
     """Download a previously extracted yt-dlp item using ParseHub's shared process layer."""
@@ -416,6 +449,7 @@ async def run_ytdlp_download(
         callback=callback,
         callback_args=callback_args,
         callback_kwargs=callback_kwargs,
+        progress_hook=progress_hook,
     )
     if timeout_seconds is None:
         await operation
