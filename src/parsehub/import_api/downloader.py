@@ -41,6 +41,7 @@ type ProgressClock = Callable[[], float]
 
 _PROGRESS_WRITE_INTERVAL_SECONDS = 0.25
 _MAX_PROGRESS_STREAMS = 16
+_COOKIE_FILE_RETRY_DELAYS_SECONDS = (0.15, 0.35, 0.75)
 
 
 class ImportFailure(RuntimeError):
@@ -265,7 +266,7 @@ class YoutubeImporter:
                 percent=None,
             ))
         with tempfile.TemporaryDirectory(prefix="parsehub-youtube-cookie-") as cookie_dir:
-            cookie_path = self._copy_cookies(Path(cookie_dir))
+            cookie_path = await self._copy_cookies(Path(cookie_dir), deadline=deadline)
             metadata = await self._extract_metadata(source, cookie_path=cookie_path, deadline=deadline)
             self._validate_metadata(source, metadata)
             if progress:
@@ -495,16 +496,15 @@ class YoutubeImporter:
             raise ImportFailure("media_validation_failed", "实测视频时长无效。")
         return width, height, round(numeric_duration, 3)
 
-    def _copy_cookies(self, work_dir: Path) -> Path | None:
+    async def _copy_cookies(self, work_dir: Path, *, deadline: float) -> Path | None:
         source = self.config.youtube_cookies_file
         if source is None:
             return None
         target = work_dir / ".youtube-cookies.txt"
         lines = ["# Netscape HTTP Cookie File\n"]
-        try:
-            raw_lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
-        except (OSError, UnicodeError) as exc:
-            raise ImportFailure("cookie_file_invalid", "服务端 YouTube Cookie 文件不可读或格式无效。") from exc
+        raw_lines = (
+            await self._read_cookie_file(source, deadline=deadline)
+        ).splitlines(keepends=True)
         for raw_line in raw_lines:
             candidate = raw_line.removeprefix("#HttpOnly_")
             if candidate.startswith("#") or not candidate.strip():
@@ -518,6 +518,28 @@ class YoutubeImporter:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.writelines(lines)
         return target
+
+    async def _read_cookie_file(self, source: Path, *, deadline: float) -> str:
+        retry_count = len(_COOKIE_FILE_RETRY_DELAYS_SECONDS)
+        for attempt in range(retry_count + 1):
+            try:
+                return source.read_text(encoding="utf-8")
+            except FileNotFoundError as exc:
+                if attempt == retry_count:
+                    self._remaining(deadline)
+                    raise ImportFailure(
+                        "cookie_file_invalid",
+                        "服务端 YouTube Cookie 文件不可读或格式无效。",
+                    ) from exc
+                remaining = self._remaining(deadline)
+                delay = _COOKIE_FILE_RETRY_DELAYS_SECONDS[attempt]
+                await asyncio.sleep(min(delay, remaining))
+            except (OSError, UnicodeError) as exc:
+                raise ImportFailure(
+                    "cookie_file_invalid",
+                    "服务端 YouTube Cookie 文件不可读或格式无效。",
+                ) from exc
+        raise AssertionError("cookie retry loop must return or raise")
 
     @staticmethod
     def _cookie_args(cookie_path: Path | None) -> list[str]:

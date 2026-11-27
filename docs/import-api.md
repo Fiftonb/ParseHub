@@ -203,7 +203,7 @@ docker compose -f compose.yaml -f compose.cookies.yaml exec --user 10001 \
   import-api test -r /run/parsehub/youtube-cookies.txt
 ```
 
-挂载的是目录而不是单文件。运行中的同一容器里，新导入任务会在开始时读取并复制当前 `youtube-cookies.txt`，已有任务继续使用自己的 `/tmp` 私有副本；更新登录态不需要重启容器，也不会影响已经运行的任务。服务只保留 `youtube.com` 域 Cookie，私有副本目录为 `0700`、文件为 `0600`，任务结束后删除。
+挂载的是目录而不是单文件。运行中的同一容器里，新导入任务会在开始时读取并复制当前 `youtube-cookies.txt`，已有任务继续使用自己的 `/tmp` 私有副本；更新登录态不需要重启容器，也不会影响已经运行的任务。若原子替换后遇到容器挂载层短暂的不可见窗口，服务只对已配置 Cookie 路径的 `ENOENT` 做最多约 1.25 秒的有界退避重试，其他读取错误立即失败。服务只保留 `youtube.com` 域 Cookie，私有副本目录为 `0700`、文件为 `0600`，任务结束后删除。
 
 ### SSH 更新
 

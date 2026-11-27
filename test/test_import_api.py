@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from PIL import Image
 from yt_dlp import YoutubeDL
@@ -563,6 +563,122 @@ class PrivateCookieTest(unittest.TestCase):
             sort_value = download_command[download_command.index("--format-sort") + 1]
             self.assertTrue(sort_value.startswith("res,"))
             self.assertLess(sort_value.index("res"), sort_value.index("codec:h264"))
+
+
+class CookieFileReplacementRaceTest(unittest.IsolatedAsyncioTestCase):
+    COOKIE_TEXT = (
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tprivate-session\n"
+    )
+
+    async def test_transient_enoent_retries_then_creates_private_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "youtube-cookies.txt"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            importer = YoutubeImporter(config_for(root / "data", youtube_cookies_file=source))
+            sleep = AsyncMock()
+
+            with (
+                patch.object(
+                    Path,
+                    "read_text",
+                    side_effect=[FileNotFoundError("replacement window"), self.COOKIE_TEXT],
+                ) as read_text,
+                patch("parsehub.import_api.downloader.asyncio.sleep", new=sleep),
+            ):
+                copied = await importer._copy_cookies(
+                    work_dir,
+                    deadline=time.monotonic() + 5,
+                )
+
+            self.assertIsNotNone(copied)
+            assert copied is not None
+            self.assertEqual(read_text.call_count, 2)
+            sleep.assert_awaited_once_with(0.15)
+            self.assertEqual(copied.read_text(encoding="utf-8"), self.COOKIE_TEXT)
+            self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o600)
+
+    async def test_permanent_enoent_retries_are_bounded_and_leak_no_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "secret" / "youtube-cookies.txt"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            importer = YoutubeImporter(config_for(root / "data", youtube_cookies_file=source))
+            sleep = AsyncMock()
+
+            with (
+                patch.object(Path, "read_text", side_effect=FileNotFoundError(str(source))) as read_text,
+                patch("parsehub.import_api.downloader.asyncio.sleep", new=sleep),
+                self.assertRaises(ImportFailure) as raised,
+            ):
+                await importer._copy_cookies(work_dir, deadline=time.monotonic() + 5)
+
+            self.assertEqual(raised.exception.code, "cookie_file_invalid")
+            self.assertEqual(read_text.call_count, 4)
+            self.assertEqual(
+                sleep.await_args_list,
+                [call(0.15), call(0.35), call(0.75)],
+            )
+            self.assertNotIn(str(source), raised.exception.public_message)
+            self.assertFalse((work_dir / ".youtube-cookies.txt").exists())
+
+    async def test_permission_failure_is_immediate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "youtube-cookies.txt"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            importer = YoutubeImporter(config_for(root / "data", youtube_cookies_file=source))
+            sleep = AsyncMock()
+
+            with (
+                patch.object(
+                    Path,
+                    "read_text",
+                    side_effect=PermissionError(str(source)),
+                ) as read_text,
+                patch("parsehub.import_api.downloader.asyncio.sleep", new=sleep),
+                self.assertRaises(ImportFailure) as raised,
+            ):
+                await importer._copy_cookies(work_dir, deadline=time.monotonic() + 5)
+
+            self.assertEqual(raised.exception.code, "cookie_file_invalid")
+            read_text.assert_called_once()
+            sleep.assert_not_awaited()
+            self.assertNotIn(str(source), raised.exception.public_message)
+
+    async def test_retry_wait_can_be_cancelled_without_creating_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "youtube-cookies.txt"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            importer = YoutubeImporter(config_for(root / "data", youtube_cookies_file=source))
+            retry_wait_started = asyncio.Event()
+
+            async def pending_retry_wait(_delay: float) -> None:
+                retry_wait_started.set()
+                await asyncio.Future()
+
+            with (
+                patch.object(Path, "read_text", side_effect=FileNotFoundError(str(source))),
+                patch(
+                    "parsehub.import_api.downloader.asyncio.sleep",
+                    side_effect=pending_retry_wait,
+                ),
+            ):
+                task = asyncio.create_task(
+                    importer._copy_cookies(work_dir, deadline=time.monotonic() + 5)
+                )
+                await retry_wait_started.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+            self.assertFalse((work_dir / ".youtube-cookies.txt").exists())
 
 
 class ImportFailureTest(unittest.TestCase):
