@@ -34,7 +34,7 @@ COPY src ./src
 
 RUN groupadd --gid 10001 parsehub \
     && useradd --uid 10001 --gid parsehub --home-dir /tmp --no-create-home parsehub \
-    && mkdir -p /data/imports /run/parsehub \
+    && mkdir -p /data/imports /run/parsehub/session \
     && chown -R parsehub:parsehub /data/imports /run/parsehub
 
 ENV PATH="/app/.venv/bin:${PATH}"

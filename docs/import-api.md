@@ -1,6 +1,6 @@
 # YouTube 媒体导入 API
 
-首版只接受公开的 YouTube 单视频。接口不接收 Cookie、代理、格式、请求头或任何下载参数，只接受一个 HTTPS YouTube URL。除健康检查外，所有接口都要求同一个服务级 API key。
+首版只接受公开的 YouTube 单视频。接口不接收 Cookie、代理、格式、请求头或任何下载参数，只接受一个 HTTPS YouTube URL。健康检查不需要鉴权，常规导入和读取接口要求服务级导入 API key。可选的 YouTube session 管理接口使用另一枚管理令牌。
 
 ## 启动
 
@@ -205,6 +205,68 @@ docker compose -f compose.yaml -f compose.cookies.yaml exec --user 10001 \
 
 挂载的是目录而不是单文件。运行中的同一容器里，新导入任务会在开始时读取并复制当前 `youtube-cookies.txt`，已有任务继续使用自己的 `/tmp` 私有副本；更新登录态不需要重启容器，也不会影响已经运行的任务。若原子替换后遇到容器挂载层短暂的不可见窗口，服务只对已配置 Cookie 路径的 `ENOENT` 做最多约 1.25 秒的有界退避重试，其他读取错误立即失败。服务只保留 `youtube.com` 域 Cookie，私有副本目录为 `0700`、文件为 `0600`，任务结束后删除。
 
+### HTTPS 管理令牌更新
+
+日常远程更新可使用独立的 HTTPS 管理接口。该接口只在显式配置管理令牌和专用可写 session 目录后启用。管理令牌与普通导入 API key 必须不同，普通导入 key 不能调用写入接口。
+
+在受保护的 `.env` 中生成独立管理令牌，不覆盖已有变量：
+
+```bash
+(
+  umask 077
+  python3 - <<'PY'
+from pathlib import Path
+import secrets
+
+path = Path(".env")
+contents = path.read_text(encoding="utf-8")
+name = "PARSEHUB_IMPORT_YOUTUBE_SESSION_MANAGEMENT_TOKEN"
+if any(line.startswith(f"{name}=") for line in contents.splitlines()):
+    raise SystemExit(f"{name} already exists; refusing to append a duplicate")
+
+with path.open("a", encoding="utf-8") as env_file:
+    if contents and not contents.endswith("\n"):
+        env_file.write("\n")
+    env_file.write(
+        f"{name}="
+        f"{secrets.token_urlsafe(32)}\n"
+    )
+PY
+)
+chmod 600 .env
+```
+
+片段在变量已存在时直接失败，不会覆盖已有 secret 或追加重复行。
+
+服务端使用专用命名卷启动。命名卷由镜像内 UID `10001` 初始化为私有目录，不要求宿主 session 目录权限：
+
+```bash
+docker compose \
+  -f compose.yaml \
+  -f compose.session-management.yaml \
+  up --build
+```
+
+`compose.session-management.yaml` 要求
+`PARSEHUB_IMPORT_YOUTUBE_SESSION_MANAGEMENT_TOKEN`，并把导入读取路径和原子替换目标固定为卷内的
+`/run/parsehub/session/youtube-cookies.txt`。它与只读的 `compose.cookies.yaml` 分开，不会修改已有 SSH 更新部署。
+
+新命名卷初始为空。应先启动服务并完成第一次管理接口上传，再放行导入流量；在第一次上传成功前，配置中的 session 文件尚不存在，导入会返回 `cookie_file_invalid`，包括不需要登录的公开视频。
+
+客户端只向固定路径 `PUT /v1/youtube-session` 提交经过本地校验和 YouTube 过滤的显式导出文件。API 根地址必须是不含凭据和路径的 HTTPS origin，可使用标准端口或显式的有效自定义端口。管理令牌只从环境变量读取，不进入 argv、URL 或输出：
+
+```bash
+export PARSEHUB_YOUTUBE_SESSION_API_URL=https://hub.keykey.best
+export PARSEHUB_YOUTUBE_SESSION_API_TOKEN='<management-token>'
+
+scripts/sync-youtube-session \
+  --source /absolute/path/youtube-only-cookies.txt
+```
+
+客户端拒绝 HTTP、带凭据的 URL 和重定向，因此令牌与 Cookie 只会发往显式配置的 HTTPS origin。服务端再次执行完整 Netscape 格式、登录态、过期时间和 YouTube 域校验，要求准确的 `Content-Length`，在内存中完成过滤后于专用目录临时写入、`fsync`、原子替换并同步目录。无效、匿名、过期或截断的请求在替换前失败并保留旧文件。
+
+成功响应为 `204 No Content`，不返回 Cookie、摘要、路径或 session 状态。接口不接受 `GET` 或 `HEAD`，因此不能通过 API 读回 Cookie。若替换后的目录同步或连接回执丢失，服务返回不可确认结果，客户端可安全重试同一文件。运行中的导入任务继续使用自己的私有快照，后续任务读取新文件，无需重启容器。
+
 ### SSH 更新
 
 显式选择 SSH 目标：
@@ -241,8 +303,10 @@ Cookie 内容只通过 SSH stdin 传输，不进入 argv 或日志。远端校�
 | `PARSEHUB_YOUTUBE_SSH_TARGET` | SSH `host` 或 `user@host` |
 | `PARSEHUB_YOUTUBE_SSH_KNOWN_HOSTS` | 可选显式 known_hosts |
 | `PARSEHUB_YOUTUBE_REMOTE_DIR` | SSH 模式远端目录 |
+| `PARSEHUB_YOUTUBE_SESSION_API_URL` | HTTPS 管理接口的可信 origin |
+| `PARSEHUB_YOUTUBE_SESSION_API_TOKEN` | 独立 HTTPS 管理令牌，只从环境读取 |
 
-本机目录与 SSH 目标二选一。
+本机目录、SSH 目标和 HTTPS API 三选一。
 脚本不会自动加载 `.env`。请通过受保护的 shell profile、进程管理器或一次性启动包装把上述变量导出到命令环境。
 
 ### 从单文件挂载迁移

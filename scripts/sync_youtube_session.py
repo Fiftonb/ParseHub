@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import os
 import re
 import shlex
@@ -10,38 +11,53 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
+import urllib.error
+import urllib.request
 from collections.abc import Sequence
-from dataclasses import dataclass
+from http.client import HTTPMessage
 from pathlib import Path
+from typing import Any, cast
+from urllib.parse import urlsplit, urlunsplit
 
-COOKIE_FILENAME = "youtube-cookies.txt"
-MAX_COOKIE_BYTES = 1024 * 1024
-MAX_COOKIE_LINES = 10_000
+try:
+    from parsehub.youtube_session import (
+        COOKIE_FILENAME,
+        MAX_COOKIE_BYTES,
+        CookieInstallError,
+        CookieValidationError,
+        install_cookie_payload,
+        normalize_cookie_payload,
+    )
+except ModuleNotFoundError as exc:
+    _session_module_path = Path(__file__).resolve().parents[1] / "src/parsehub/youtube_session.py"
+    _session_spec = importlib.util.spec_from_file_location("parsehub_youtube_session_standalone", _session_module_path)
+    if _session_spec is None or _session_spec.loader is None:
+        raise RuntimeError("cannot load the standalone YouTube session module") from exc
+    _session_module = importlib.util.module_from_spec(_session_spec)
+    sys.modules[_session_spec.name] = _session_module
+    _session_spec.loader.exec_module(_session_module)
+    from parsehub_youtube_session_standalone import (
+        COOKIE_FILENAME,
+        MAX_COOKIE_BYTES,
+        CookieInstallError,
+        CookieValidationError,
+        install_cookie_payload,
+        normalize_cookie_payload,
+    )
+
 SSH_TIMEOUT_SECONDS = 120
+HTTPS_TIMEOUT_SECONDS = 120
+API_SESSION_PATH = "/v1/youtube-session"
 ENV_SOURCE = "PARSEHUB_YOUTUBE_SESSION_SOURCE"
 ENV_LOCAL_DIR = "PARSEHUB_YOUTUBE_SESSION_DIR"
 ENV_GROUP_GID = "PARSEHUB_YOUTUBE_SESSION_GID"
 ENV_SSH_TARGET = "PARSEHUB_YOUTUBE_SSH_TARGET"
 ENV_SSH_KNOWN_HOSTS = "PARSEHUB_YOUTUBE_SSH_KNOWN_HOSTS"
 ENV_REMOTE_DIR = "PARSEHUB_YOUTUBE_REMOTE_DIR"
+ENV_API_URL = "PARSEHUB_YOUTUBE_SESSION_API_URL"
+ENV_API_TOKEN = "PARSEHUB_YOUTUBE_SESSION_API_TOKEN"
 
-_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
-_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _SSH_TARGET_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
-_AUTH_COOKIE_NAMES = frozenset(
-    {
-        "SID",
-        "HSID",
-        "SSID",
-        "APISID",
-        "SAPISID",
-        "__Secure-1PSID",
-        "__Secure-1PAPISID",
-        "__Secure-3PSID",
-        "__Secure-3PAPISID",
-    }
-)
 
 _REMOTE_INSTALLER = r"""
 import hashlib
@@ -124,36 +140,6 @@ class SyncError(RuntimeError):
     pass
 
 
-@dataclass(frozen=True, slots=True)
-class CookieRecord:
-    http_only: bool
-    leading_dot: bool
-    domain: str
-    include_subdomains: bool
-    path: str
-    secure: bool
-    expires: int
-    name: str
-    value: str
-    youtube: bool
-
-    def serialize(self) -> str:
-        domain = f"{'.' if self.leading_dot else ''}{self.domain}"
-        if self.http_only:
-            domain = f"#HttpOnly_{domain}"
-        return "\t".join(
-            (
-                domain,
-                "TRUE" if self.include_subdomains else "FALSE",
-                self.path,
-                "TRUE" if self.secure else "FALSE",
-                str(self.expires),
-                self.name,
-                self.value,
-            )
-        )
-
-
 def _browser_profile_roots() -> tuple[Path, ...]:
     home = Path.home()
     roots = [
@@ -206,109 +192,11 @@ def _read_source(path: Path) -> str:
         raise SyncError("source cookie file is not valid UTF-8 Netscape text") from exc
 
 
-def _truth_field(value: str, label: str) -> bool:
-    normalized = value.upper()
-    if normalized == "TRUE":
-        return True
-    if normalized == "FALSE":
-        return False
-    raise SyncError(f"invalid Netscape {label} field")
-
-
-def _parse_cookie_line(line: str, line_number: int) -> CookieRecord | None:
-    if not line.strip() or (line.startswith("#") and not line.startswith("#HttpOnly_")):
-        return None
-    fields = line.split("\t")
-    if len(fields) != 7:
-        raise SyncError(f"invalid Netscape cookie record at line {line_number}")
-
-    raw_domain, include_subdomains, cookie_path, secure, expires, name, value = fields
-    http_only = raw_domain.startswith("#HttpOnly_")
-    domain_value = raw_domain.removeprefix("#HttpOnly_")
-    leading_dot = domain_value.startswith(".")
-    domain = domain_value.removeprefix(".").lower()
-    if (
-        not domain
-        or domain.startswith(".")
-        or ".." in domain
-        or not _DOMAIN_RE.fullmatch(domain)
-        or ":" in domain
-        or "/" in domain
-    ):
-        raise SyncError(f"invalid cookie domain at line {line_number}")
-    if not cookie_path.startswith("/") or any(character in cookie_path for character in "\r\n"):
-        raise SyncError(f"invalid cookie path at line {line_number}")
-    if not _COOKIE_NAME_RE.fullmatch(name):
-        raise SyncError(f"invalid cookie name at line {line_number}")
-    if not value or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
-        raise SyncError(f"empty or invalid cookie value at line {line_number}")
-    if not expires.isdigit():
-        raise SyncError(f"invalid cookie expiry at line {line_number}")
-
-    return CookieRecord(
-        http_only=http_only,
-        leading_dot=leading_dot,
-        domain=domain,
-        include_subdomains=_truth_field(include_subdomains, "domain"),
-        path=cookie_path,
-        secure=_truth_field(secure, "secure"),
-        expires=int(expires),
-        name=name,
-        value=value,
-        youtube=domain == "youtube.com" or domain.endswith(".youtube.com"),
-    )
-
-
 def validate_cookie_file(source: Path) -> bytes:
-    lines = _read_source(source).splitlines()
-    if len(lines) > MAX_COOKIE_LINES:
-        raise SyncError("source cookie file contains too many lines")
-
-    now = int(time.time())
-    accepted: list[CookieRecord] = []
-    auth_names: set[str] = set()
-    has_login_info = False
-    for line_number, line in enumerate(lines, start=1):
-        record = _parse_cookie_line(line, line_number)
-        if record is None or not record.youtube:
-            continue
-        if record.expires and record.expires < now:
-            continue
-        accepted.append(record)
-        if record.name == "LOGIN_INFO":
-            has_login_info = True
-        if record.name in _AUTH_COOKIE_NAMES:
-            auth_names.add(record.name)
-
-    if not accepted:
-        raise SyncError("no current youtube.com cookies found")
-    if not has_login_info and len(auth_names) < 2:
-        raise SyncError("no non-anonymous YouTube login session found")
-
-    output = "# Netscape HTTP Cookie File\n" + "\n".join(record.serialize() for record in accepted) + "\n"
-    payload = output.encode("utf-8")
-    if len(payload) > MAX_COOKIE_BYTES:
-        raise SyncError("filtered cookie file exceeds the size limit")
-    return payload
-
-
-def _secure_directory(path: Path, group_gid: int | None) -> None:
-    if path.is_symlink():
-        raise SyncError("destination directory must not be a symlink")
     try:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    except OSError as exc:
-        raise SyncError("destination directory cannot be created") from exc
-    path_stat = path.lstat()
-    if not stat.S_ISDIR(path_stat.st_mode) or stat.S_ISLNK(path_stat.st_mode):
-        raise SyncError("destination path must be a directory")
-    if path_stat.st_uid != os.geteuid():
-        raise SyncError("destination directory must be owned by the current user")
-    if group_gid is not None:
-        os.chown(path, -1, group_gid)
-        os.chmod(path, 0o750)
-        return
-    os.chmod(path, 0o700)
+        return cast(bytes, normalize_cookie_payload(_read_source(source).encode("utf-8")))
+    except CookieValidationError as exc:
+        raise SyncError(str(exc)) from exc
 
 
 def _fsync_directory(path: Path) -> None:
@@ -320,41 +208,17 @@ def _fsync_directory(path: Path) -> None:
 
 
 def install_local(payload: bytes, output_dir: Path, group_gid: int | None) -> str | None:
-    output_dir = output_dir.expanduser()
-    _secure_directory(output_dir, group_gid)
-    target = output_dir / COOKIE_FILENAME
-    descriptor: int | None = None
-    temporary_path: Path | None = None
-    replaced = False
     try:
-        descriptor, temporary_name = tempfile.mkstemp(prefix=".youtube-cookies.", dir=output_dir)
-        temporary_path = Path(temporary_name)
-        if group_gid is not None:
-            os.fchown(descriptor, -1, group_gid)
-            os.fchmod(descriptor, 0o640)
-        else:
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "wb") as stream:
-            descriptor = None
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_path, target)
-        temporary_path = None
-        replaced = True
-        try:
-            _fsync_directory(output_dir)
-        except OSError:
-            return "local file installed, but directory sync failed; retry is safe"
-    except OSError as exc:
-        if replaced:
+        install_cookie_payload(
+            payload,
+            output_dir.expanduser(),
+            group_gid,
+            sync_directory=_fsync_directory,
+        )
+    except CookieInstallError as exc:
+        if exc.replaced:
             return "local file installed, but durability could not be confirmed; retry is safe"
         raise SyncError("local cookie update failed before replacement; the previous file was preserved") from exc
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
     return None
 
 
@@ -521,6 +385,79 @@ def _mapped_ssh_failure(return_code: int, stderr: bytes) -> str:
     return f"SSH command failed with exit code {return_code}"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: Any,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def _validate_api_endpoint(api_url: str) -> str:
+    value = api_url.strip()
+    if not value or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
+        raise SyncError("session API URL is invalid")
+    try:
+        parsed = urlsplit(value)
+        _port = parsed.port
+    except ValueError as exc:
+        raise SyncError("session API URL is invalid") from exc
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise SyncError("session API URL must be a fixed trusted HTTPS origin without credentials or a path")
+    return urlunsplit(("https", parsed.netloc, API_SESSION_PATH, "", ""))
+
+
+def _management_token() -> str:
+    token = _environment_text(ENV_API_TOKEN)
+    if token is None:
+        raise SyncError(f"{ENV_API_TOKEN} is required for HTTPS session updates")
+    if not token.isascii() or any(ord(character) < 0x21 or ord(character) == 0x7F for character in token):
+        raise SyncError(f"{ENV_API_TOKEN} must not contain whitespace")
+    return token
+
+
+def install_https(payload: bytes, api_url: str) -> None:
+    endpoint = _validate_api_endpoint(api_url)
+    token = _management_token()
+    request = urllib.request.Request(
+        endpoint,
+        data=payload,
+        method="PUT",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/x-netscape-cookie-file",
+        },
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(request, timeout=HTTPS_TIMEOUT_SECONDS) as response:
+            if response.status != 204:
+                raise SyncError("session management API returned an unexpected response")
+    except urllib.error.HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise SyncError("session management token was rejected") from exc
+        if exc.code in {400, 411, 413}:
+            raise SyncError("session management API rejected the explicit cookie file") from exc
+        if exc.code in {408, 502, 503, 504}:
+            raise SyncError("session update outcome is unknown; retry the same explicit cookie file") from exc
+        raise SyncError(f"session management API failed with HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SyncError("session update outcome is unknown; retry the same explicit cookie file") from exc
+
+
 def _positive_gid(value: str) -> int:
     try:
         group_gid = int(value)
@@ -568,6 +505,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=_environment_text(ENV_SSH_TARGET),
         help=f"explicit SSH host or user@host (env: {ENV_SSH_TARGET})",
     )
+    destination.add_argument(
+        "--api-url",
+        default=_environment_text(ENV_API_URL),
+        help=f"trusted HTTPS origin for session management (env: {ENV_API_URL})",
+    )
     parser.add_argument(
         "--ssh-known-hosts",
         type=Path,
@@ -593,15 +535,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.source is None:
         parser.error(f"--source or {ENV_SOURCE} is required")
+    destination_count = sum(
+        value is not None
+        for value in (
+            args.output_dir,
+            args.ssh_target,
+            args.api_url,
+        )
+    )
+    if destination_count > 1:
+        parser.error("choose exactly one of --output-dir, --ssh-target, or --api-url")
     if args.ssh_target:
-        if args.output_dir is not None:
-            parser.error("choose exactly one of --output-dir or --ssh-target")
         if args.remote_dir is None:
             parser.error(f"--ssh-target requires --remote-dir or {ENV_REMOTE_DIR}")
+    elif args.api_url:
+        if args.group_gid is not None or args.remote_dir is not None or args.ssh_known_hosts is not None:
+            parser.error("SSH and group options cannot be combined with --api-url")
+        args.ssh_known_hosts = None
+        args.remote_dir = None
     else:
         output_dir = args.output_dir
         if output_dir is None:
-            parser.error(f"choose --output-dir or {ENV_LOCAL_DIR}, or configure SSH mode")
+            parser.error(f"choose --output-dir or {ENV_LOCAL_DIR}, --api-url or {ENV_API_URL}, or configure SSH mode")
         args.ssh_known_hosts = None
         args.remote_dir = None
 
@@ -615,6 +570,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 remote_dir=args.remote_dir,
                 group_gid=args.group_gid,
             )
+        elif args.api_url:
+            install_https(payload, args.api_url)
+            warning = None
         else:
             warning = install_local(payload, output_dir, args.group_gid)
     except SyncError as exc:

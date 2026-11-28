@@ -10,6 +10,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..youtube_session import (
+    MAX_COOKIE_BYTES,
+    CookieInstallError,
+    CookieValidationError,
+    install_cookie_payload,
+    normalize_cookie_payload,
+)
 from .config import ImportApiConfig
 from .models import JobStatus
 from .service import ImportService, QueueFullError, StorageFullError
@@ -18,7 +25,9 @@ from .urls import InvalidYoutubeUrl
 
 _MAX_REQUEST_BYTES = 8192
 _IMPORT_PATH = re.compile(r"^/v1/imports/([0-9a-f-]{36})(?:/(video|cover))?$")
+_SESSION_PATH = "/v1/youtube-session"
 _AUTH_CHALLENGE = 'Bearer realm="parsehub-import-api"'
+_MANAGEMENT_AUTH_CHALLENGE = 'Bearer realm="parsehub-youtube-session-management"'
 _CONTENT_TYPES = {
     ".mp4": "video/mp4",
     ".mkv": "video/x-matroska",
@@ -94,10 +103,79 @@ class ImportRequestHandler(BaseHTTPRequestHandler):
             extra_headers={"Location": f"/v1/imports/{job.id}"},
         )
 
+    def do_PUT(self) -> None:
+        path = urlparse(self.path).path
+        if path != _SESSION_PATH or self.server.service.config.youtube_session_management_token is None:
+            self._reject_unread_request(HTTPStatus.NOT_FOUND, "not_found", "接口不存在。")
+            return
+        if not self._authorize_management():
+            return
+        content_type = self.headers.get_content_type()
+        if content_type not in {"application/x-netscape-cookie-file", "text/plain"}:
+            self._reject_unread_request(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "请求必须使用 Netscape Cookie 文件格式。",
+            )
+            return
+        raw = self._read_raw_body(MAX_COOKIE_BYTES)
+        if raw is None:
+            return
+        try:
+            payload = normalize_cookie_payload(raw)
+        except CookieValidationError:
+            self._error(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_youtube_session",
+                "YouTube session 文件无效、已过期或不是完整的登录导出。",
+            )
+            return
+        write_dir = self.server.service.config.youtube_session_write_dir
+        if write_dir is None:
+            self._error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "session_management_unavailable",
+                "YouTube session 管理未启用。",
+            )
+            return
+        try:
+            install_cookie_payload(payload, write_dir)
+        except CookieInstallError as exc:
+            if exc.replaced:
+                logging.getLogger("parsehub.import_api").warning(
+                    "YouTube session replacement completed without confirmed directory durability"
+                )
+                self._error(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "session_update_unconfirmed",
+                    "YouTube session 已替换，但目录持久化未确认；可安全重试同一文件。",
+                )
+            else:
+                logging.getLogger("parsehub.import_api").warning("YouTube session replacement failed before commit")
+                self._error(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "session_update_failed",
+                    "YouTube session 更新失败，原文件保持不变。",
+                )
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _handle_read(self, *, head: bool) -> None:
         path = urlparse(self.path).path
         if path == "/healthz":
             self._json(HTTPStatus.OK, {"status": "ok"}, head=head)
+            return
+        if path == _SESSION_PATH:
+            self._error(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "YouTube session 不接受读取。",
+                head=head,
+                extra_headers={"Allow": "PUT"},
+            )
             return
         if not self._authorize(head=head):
             return
@@ -154,6 +232,33 @@ class ImportRequestHandler(BaseHTTPRequestHandler):
             return True
         return self._unauthorized(head=head)
 
+    def _authorize_management(self) -> bool:
+        management_token = self.server.service.config.youtube_session_management_token
+        values = self.headers.get_all("Authorization", [])
+        if management_token is not None and len(values) == 1:
+            scheme, separator, credential = values[0].partition(" ")
+            if (
+                separator
+                and scheme.lower() == "bearer"
+                and credential
+                and hmac.compare_digest(
+                    credential.encode("utf-8"),
+                    management_token.encode("utf-8"),
+                )
+            ):
+                return True
+        self.close_connection = True
+        self._error(
+            HTTPStatus.UNAUTHORIZED,
+            "unauthorized",
+            "缺少或无效的 YouTube session 管理凭据。",
+            extra_headers={
+                "WWW-Authenticate": _MANAGEMENT_AUTH_CHALLENGE,
+                "Connection": "close",
+            },
+        )
+        return False
+
     def _unauthorized(self, *, head: bool) -> bool:
         self.close_connection = True
         self._error(
@@ -191,6 +296,57 @@ class ImportRequestHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "invalid_request", "JSON 顶层必须是对象。")
             return None
         return payload
+
+    def _read_raw_body(self, maximum_bytes: int) -> bytes | None:
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._reject_unread_request(
+                HTTPStatus.LENGTH_REQUIRED,
+                "length_required",
+                "请求必须提供 Content-Length。",
+            )
+            return None
+        content_lengths = self.headers.get_all("Content-Length", [])
+        if len(content_lengths) != 1:
+            self._reject_unread_request(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_length",
+                "Content-Length 缺失或重复。",
+            )
+            return None
+        content_length = content_lengths[0].strip()
+        if not content_length.isascii() or not content_length.isdecimal():
+            self._reject_unread_request(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_length",
+                "Content-Length 无效。",
+            )
+            return None
+        length = int(content_length)
+        if length < 1:
+            self._reject_unread_request(HTTPStatus.BAD_REQUEST, "invalid_request", "请求体不能为空。")
+            return None
+        if length > maximum_bytes:
+            self._reject_unread_request(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                "request_too_large",
+                "请求体过大。",
+            )
+            return None
+        body = self.rfile.read(length)
+        if len(body) != length:
+            self.close_connection = True
+            self._error(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_request",
+                "请求体不完整。",
+                extra_headers={"Connection": "close"},
+            )
+            return None
+        return body
+
+    def _reject_unread_request(self, status: HTTPStatus, code: str, message: str) -> None:
+        self.close_connection = True
+        self._error(status, code, message, extra_headers={"Connection": "close"})
 
     def _serve_file(self, path: Path, *, head: bool) -> None:
         size = path.stat().st_size
@@ -287,7 +443,16 @@ class ImportRequestHandler(BaseHTTPRequestHandler):
         )
 
     def log_message(self, format: str, *args: object) -> None:
-        logging.getLogger("parsehub.import_api").info("%s - %s", self.address_string(), format % args)
+        message = format % args
+        request_line = getattr(self, "requestline", "")
+        if request_line:
+            safe_request_line = (
+                f"{getattr(self, 'command', '-')} "
+                f"{urlparse(getattr(self, 'path', '')).path} "
+                f"{getattr(self, 'request_version', '-')}"
+            )
+            message = message.replace(request_line, safe_request_line)
+        logging.getLogger("parsehub.import_api").info("%s - %s", self.address_string(), message)
 
 
 def create_http_server(config: ImportApiConfig) -> ImportHttpServer:

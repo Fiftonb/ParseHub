@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import http.client
 import importlib.util
+import io
 import json
 import os
 import stat
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -72,6 +76,156 @@ raise SystemExit(result.returncode)
 
 
 class TestSyncYoutubeSession:
+    def test_api_url_accepts_only_a_fixed_trusted_https_origin(self) -> None:
+        assert SYNC_MODULE._validate_api_endpoint("https://hub.example") == "https://hub.example/v1/youtube-session"
+        assert SYNC_MODULE._validate_api_endpoint("https://hub.example/") == "https://hub.example/v1/youtube-session"
+        assert (
+            SYNC_MODULE._validate_api_endpoint("https://127.0.0.1:9443") == "https://127.0.0.1:9443/v1/youtube-session"
+        )
+
+        invalid = [
+            "http://hub.example",
+            "https://user:pass@hub.example",
+            "https://hub.example/api",
+            "https://hub.example?token=secret",
+            "https://hub.example#fragment",
+            "https://hub.example:99999",
+            "https://",
+        ]
+        for value in invalid:
+            with pytest.raises(SYNC_MODULE.SyncError):
+                SYNC_MODULE._validate_api_endpoint(value)
+
+    def test_https_update_uses_fixed_path_env_token_and_no_redirects(self, tmp_path: Path) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeResponse:
+            status = 204
+
+            def __enter__(self) -> FakeResponse:
+                return self
+
+            def __exit__(self, *arguments: object) -> None:
+                return None
+
+        class FakeOpener:
+            def open(self, request: urllib.request.Request, *, timeout: int) -> FakeResponse:
+                captured.update(
+                    {
+                        "url": request.full_url,
+                        "method": request.method,
+                        "body": request.data,
+                        "headers": {key.lower(): value for key, value in request.header_items()},
+                        "timeout": timeout,
+                    }
+                )
+                return FakeResponse()
+
+        payload = SYNC_MODULE.validate_cookie_file(self._source_with_cookies(tmp_path))
+        with (
+            patch.dict(
+                os.environ,
+                {"PARSEHUB_YOUTUBE_SESSION_API_TOKEN": "management-secret"},
+                clear=False,
+            ),
+            patch.object(SYNC_MODULE.urllib.request, "build_opener", return_value=FakeOpener()),
+        ):
+            SYNC_MODULE.install_https(payload, "https://hub.example")
+
+        assert captured["url"] == "https://hub.example/v1/youtube-session"
+        assert captured["method"] == "PUT"
+        assert captured["body"] == payload
+        assert captured["headers"] == {
+            "authorization": "Bearer management-secret",
+            "content-type": "application/x-netscape-cookie-file",
+        }
+        assert captured["timeout"] == SYNC_MODULE.HTTPS_TIMEOUT_SECONDS
+        assert (
+            SYNC_MODULE._NoRedirectHandler().redirect_request(
+                urllib.request.Request("https://hub.example"),
+                None,
+                302,
+                "Found",
+                {},
+                "https://attacker.example",
+            )
+            is None
+        )
+
+    def test_https_failure_does_not_echo_token_or_cookie_payload(self, tmp_path: Path) -> None:
+        class RedirectingOpener:
+            def open(self, request: urllib.request.Request, *, timeout: int) -> None:
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    400,
+                    "Bad Request",
+                    http.client.HTTPMessage(),
+                    io.BytesIO(b"management-secret sid-secret"),
+                )
+
+        payload = SYNC_MODULE.validate_cookie_file(self._source_with_cookies(tmp_path))
+        with (
+            patch.dict(
+                os.environ,
+                {"PARSEHUB_YOUTUBE_SESSION_API_TOKEN": "management-secret"},
+                clear=False,
+            ),
+            patch.object(SYNC_MODULE.urllib.request, "build_opener", return_value=RedirectingOpener()),
+            pytest.raises(SYNC_MODULE.SyncError) as raised,
+        ):
+            SYNC_MODULE.install_https(payload, "https://hub.example")
+
+        message = str(raised.value)
+        assert "management-secret" not in message
+        assert "sid-secret" not in message
+        assert "rejected" in message
+
+    def test_https_transport_failure_is_retry_safe_without_leaking_details(self, tmp_path: Path) -> None:
+        class FailingOpener:
+            def open(self, request: urllib.request.Request, *, timeout: int) -> None:
+                raise urllib.error.URLError("management-secret sid-secret")
+
+        payload = SYNC_MODULE.validate_cookie_file(self._source_with_cookies(tmp_path))
+        with (
+            patch.dict(
+                os.environ,
+                {"PARSEHUB_YOUTUBE_SESSION_API_TOKEN": "management-secret"},
+                clear=False,
+            ),
+            patch.object(SYNC_MODULE.urllib.request, "build_opener", return_value=FailingOpener()),
+            pytest.raises(SYNC_MODULE.SyncError) as raised,
+        ):
+            SYNC_MODULE.install_https(payload, "https://hub.example")
+
+        message = str(raised.value)
+        assert "outcome is unknown" in message
+        assert "retry the same explicit cookie file" in message
+        assert "management-secret" not in message
+        assert "sid-secret" not in message
+
+    def test_api_mode_requires_env_token_without_accepting_it_on_cli(self, tmp_path: Path) -> None:
+        source = self._source_with_cookies(tmp_path)
+        environment = dict(os.environ)
+        environment.pop("PARSEHUB_YOUTUBE_SESSION_API_TOKEN", None)
+        environment.pop("PARSEHUB_YOUTUBE_SESSION_API_URL", None)
+        result = run_sync(
+            "--source",
+            str(source),
+            "--api-url",
+            "https://hub.example",
+            env=environment,
+        )
+
+        assert result.returncode == 1
+        assert b"PARSEHUB_YOUTUBE_SESSION_API_TOKEN" in result.stderr
+        assert b"management-secret" not in result.stderr
+        assert not any("token" in action.dest for action in SYNC_MODULE.build_parser()._actions)
+
+    def _source_with_cookies(self, tmp_path: Path) -> Path:
+        path = tmp_path / "youtube-only-cookies.txt"
+        path.write_text(VALID_COOKIES, encoding="utf-8")
+        return path
+
     def test_local_sync_filters_youtube_and_uses_private_permissions(self, tmp_path: Path) -> None:
         source = tmp_path / "youtube-export.txt"
         source.write_text(VALID_COOKIES, encoding="utf-8")

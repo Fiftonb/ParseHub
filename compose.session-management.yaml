@@ -1,0 +1,11 @@
+services:
+  import-api:
+    environment:
+      PARSEHUB_IMPORT_YOUTUBE_COOKIES_FILE: /run/parsehub/session/youtube-cookies.txt
+      PARSEHUB_IMPORT_YOUTUBE_SESSION_MANAGEMENT_TOKEN: "${PARSEHUB_IMPORT_YOUTUBE_SESSION_MANAGEMENT_TOKEN:?set PARSEHUB_IMPORT_YOUTUBE_SESSION_MANAGEMENT_TOKEN}"
+      PARSEHUB_IMPORT_YOUTUBE_SESSION_WRITE_DIR: /run/parsehub/session
+    volumes:
+      - youtube-session-data:/run/parsehub/session
+
+volumes:
+  youtube-session-data:
